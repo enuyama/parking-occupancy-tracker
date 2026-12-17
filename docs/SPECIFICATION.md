@@ -242,11 +242,16 @@ current >= crowded_at    -> CROWDED   （かつ < full_at）
 {
   "current_count": 12,
   "status": "CROWDED",
-  "updated_at": "2026-05-26T07:34:21.123456+00:00"
+  "updated_at": "2026-05-26T07:34:21.123456+00:00",
+  "full_at": 100,
+  "crowded_at": 80,
+  "config_full_at": 100,
+  "config_crowded_at": 80
 }
 ```
 
 - `updated_at` は UTC ISO8601。
+- `full_at` / `crowded_at` は GUI で調整した現在の閾値、`config_full_at` / `config_crowded_at` は保存時点の `config.toml` 側の閾値（config 編集の検出用）。
 - 書き込みは同一ディレクトリの一時ファイル → `os.replace` で原子的に置換（電源断時の半端書き込み防止）。
 - 親ディレクトリが無ければ自動作成。
 
@@ -254,8 +259,9 @@ current >= crowded_at    -> CROWDED   （かつ < full_at）
 
 起動時 `restore()`:
 - ファイルが無い → `None`（→ counter は0台で開始）。
-- JSON 破損 / 必須キー欠落 → ERROR ログを出して `None`（0台で開始）。
+- JSON 破損 / JSON オブジェクト以外（`null`・配列など）/ 不正な UTF-8 / 必須キー欠落 → ERROR ログを出して `None`（0台で開始）。
 - 正常 → `current_count` を counter の初期値に流し込む。
+- 閾値: `config_full_at` / `config_crowded_at` が両方あり、どちらかが現在の `config.toml` の値と異なる場合は config が編集されたとみなし、config の閾値を採用する（台数は維持、INFO ログ）。両方一致なら GUI 調整値（`full_at` / `crowded_at`）を復元する。キーが無い旧フォーマットは GUI 調整値を優先し、次回保存から新キーが付く。
 
 ### 6.3 履歴
 

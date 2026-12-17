@@ -79,3 +79,86 @@ def test_status_reflected_in_snapshot(tmp_path):
     assert snap["current"] == 80
     assert snap["occupancy"] == OccupancyStatus.CROWDED.value
     assert snap["total"] == 100
+
+
+def _write_cfg(tmp_path, crowded, full):
+    cfg = write_app_config(tmp_path)
+    text = cfg.read_text(encoding="utf-8")
+    text = text.replace("crowded_at = 80", f"crowded_at = {crowded}").replace(
+        "full_at    = 100", f"full_at    = {full}"
+    )
+    cfg.write_text(text, encoding="utf-8")
+    return cfg
+
+
+def test_config_threshold_edit_overrides_saved_gui_values(tmp_path):
+    cfg = _write_cfg(tmp_path, 80, 100)
+    app = Application(cfg)
+    app._handle_entry()
+    app.adjust_full_at(-10)  # GUI 調整: 90
+    assert app.counter.full_at == 90
+
+    # config.toml を編集して再起動 -> config 値を採用、台数は維持
+    _write_cfg(tmp_path, 60, 95)
+    app2 = Application(cfg)
+    assert (app2.counter.crowded_at, app2.counter.full_at) == (60, 95)
+    assert app2.counter.current == 1
+    # 新しい config 値が保存され、次の再起動では GUI 調整値が生きる
+    app2.adjust_full_at(-5)
+    app3 = Application(cfg)
+    assert app3.counter.full_at == 90
+
+
+def test_unchanged_config_restores_gui_thresholds(tmp_path):
+    cfg = _write_cfg(tmp_path, 80, 100)
+    app = Application(cfg)
+    app.adjust_full_at(-10)
+    app2 = Application(cfg)
+    assert app2.counter.full_at == 90
+
+
+def test_legacy_state_without_config_keys_keeps_gui_thresholds(tmp_path):
+    import json
+
+    cfg = _write_cfg(tmp_path, 80, 100)
+    app = Application(cfg)
+    app.adjust_full_at(-10)
+    sf = tmp_path / "state.json"
+    d = json.loads(sf.read_text(encoding="utf-8"))
+    d.pop("config_full_at")
+    d.pop("config_crowded_at")
+    sf.write_text(json.dumps(d), encoding="utf-8")
+    _write_cfg(tmp_path, 60, 95)
+    app2 = Application(cfg)
+    assert app2.counter.full_at == 90  # 旧フォーマットは従来どおり
+    # 次回保存から新キーが付く
+    assert json.loads(sf.read_text(encoding="utf-8"))["config_full_at"] == 95
+
+
+def test_every_save_path_writes_config_keys(tmp_path):
+    import json
+
+    cfg = _write_cfg(tmp_path, 80, 100)
+    app = Application(cfg)
+    sf = tmp_path / "state.json"
+
+    def keys():
+        d = json.loads(sf.read_text(encoding="utf-8"))
+        sf.write_text(json.dumps({k: v for k, v in d.items() if not k.startswith("config_")}))
+        return d.get("config_full_at"), d.get("config_crowded_at")
+
+    assert keys() == (100, 80)  # 起動時
+    app._handle_entry()
+    assert keys() == (100, 80)
+    app.adjust_current(1)
+    assert keys() == (100, 80)
+    app.adjust_full_at(-1)
+    assert keys() == (100, 80)
+    app.adjust_crowded_at(-1)
+    assert keys() == (100, 80)
+
+
+# ----- 閉（手動） ----------------------------------------------------------
+import json  # noqa: E402
+
+

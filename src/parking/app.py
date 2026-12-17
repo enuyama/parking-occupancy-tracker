@@ -116,7 +116,26 @@ class Application:
         # 1 <= crowded_at <= full_at <= total を満たす場合のみ採用する。
         # 不整合・範囲外なら config 既定の閾値にフォールバック（組単位）。
         thresholds = self.cfg.thresholds
-        if restored is not None and (restored.full_at is not None or restored.crowded_at is not None):
+        config_edited = (
+            restored is not None
+            and restored.config_full_at is not None
+            and restored.config_crowded_at is not None
+            and (restored.config_full_at, restored.config_crowded_at)
+            != (thresholds.full_at, thresholds.crowded_at)
+        )
+        if config_edited:
+            # 保存時点と現在の config 値が異なる = config.toml が編集された。
+            # 古い GUI 調整値より config を優先し、台数は維持する。
+            logger.info(
+                "config.toml の閾値が前回保存時から変更されたため、config の値を採用します"
+                "（前回 crowded=%d full=%d → 今回 crowded=%d full=%d）。台数 %d は維持します。",
+                restored.config_crowded_at,
+                restored.config_full_at,
+                thresholds.crowded_at,
+                thresholds.full_at,
+                restored.current_count,
+            )
+        elif restored is not None and (restored.full_at is not None or restored.crowded_at is not None):
             total = self.cfg.parking.total_spaces
             cand_full = restored.full_at if restored.full_at is not None else thresholds.full_at
             cand_crowded = restored.crowded_at if restored.crowded_at is not None else thresholds.crowded_at
@@ -157,9 +176,7 @@ class Application:
 
         # 復元直後の状態を1度保存（初回起動時に state ファイルを確実に作る）
         try:
-            self.store.save_state(
-                self.counter.current, self.counter.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(self.counter.current, self.counter.status)
         except OSError:
             logger.warning("初期状態の保存に失敗しました（メモリ上では継続します）。")
 
@@ -202,9 +219,7 @@ class Application:
                     result.current,
                 )
             try:
-                self.store.save_state(
-                    result.current, result.status, self.counter.full_at, self.counter.crowded_at
-                )
+                self._persist(result.current, result.status)
             except OSError:
                 # 保存失敗してもメモリ上のカウントは維持して動作継続。
                 logger.warning(
@@ -295,12 +310,21 @@ class Application:
             self._save_after_threshold_change("混雑台数", result)
             return result
 
+    def _persist(self, current: int, status) -> None:
+        """状態を保存する。config 側の閾値も併せて保存し、config 編集を次回起動で検出できるようにする。"""
+        self.store.save_state(
+            current,
+            status,
+            self.counter.full_at,
+            self.counter.crowded_at,
+            config_full_at=self.cfg.thresholds.full_at,
+            config_crowded_at=self.cfg.thresholds.crowded_at,
+        )
+
     def _save_after_threshold_change(self, label: str, result: CountResult) -> None:
         """閾値変更後の状態を永続化する（_counter_lock 保持中に呼ぶこと）。"""
         try:
-            self.store.save_state(
-                result.current, result.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(result.current, result.status)
         except OSError:
             logger.warning(
                 "%s変更の永続化に失敗しました（full_at=%d crowded_at=%d）。メモリ上では継続します。",
@@ -362,9 +386,7 @@ class Application:
     def _save_current_state(self) -> None:
         """現在状態を永続化する（_counter_lock 保持中に呼ぶこと）。"""
         try:
-            self.store.save_state(
-                self.counter.current, self.counter.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(self.counter.current, self.counter.status)
         except OSError:
             logger.warning(
                 "状態の永続化に失敗しました（current=%d）。メモリ上では継続します。",

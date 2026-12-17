@@ -164,3 +164,51 @@ def test_no_temp_files_left_behind(tmp_path):
     s.save_state(2, OccupancyStatus.EMPTY, 100, 80)
     leftovers = [p.name for p in tmp_path.iterdir() if p.name.startswith(".state-")]
     assert leftovers == []
+
+
+def test_restore_none_when_json_is_not_object(tmp_path, caplog):
+    import logging
+
+    for content in ("null", "[1, 2]", '"x"', "42"):
+        path = tmp_path / "state.json"
+        path.write_text(content, encoding="utf-8")
+        with caplog.at_level(logging.ERROR):
+            assert Store(path).restore() is None
+    assert "JSON オブジェクトではありません" in caplog.text
+
+
+def test_restore_none_when_invalid_utf8(tmp_path, caplog):
+    import logging
+
+    path = tmp_path / "state.json"
+    path.write_bytes(b"\xff\xfe\x00{")
+    with caplog.at_level(logging.ERROR):
+        assert Store(path).restore() is None
+    assert "読めません" in caplog.text
+
+
+def test_config_thresholds_roundtrip(tmp_path):
+    path = tmp_path / "state.json"
+    Store(path).save_state(5, OccupancyStatus.EMPTY, 90, 70, config_full_at=100, config_crowded_at=80)
+    r = Store(path).restore()
+    assert (r.config_full_at, r.config_crowded_at) == (100, 80)
+
+
+def test_legacy_state_has_no_config_thresholds(tmp_path):
+    path = tmp_path / "state.json"
+    Store(path).save_state(5, OccupancyStatus.EMPTY, 90, 70)
+    r = Store(path).restore()
+    assert r is not None
+    assert r.config_full_at is None and r.config_crowded_at is None
+
+
+def test_invalid_config_threshold_type_does_not_break_restore(tmp_path):
+    path = tmp_path / "state.json"
+    Store(path).save_state(5, OccupancyStatus.EMPTY, 90, 70, config_full_at=100, config_crowded_at=80)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["config_full_at"] = "abc"
+    data["config_crowded_at"] = [1]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    r = Store(path).restore()
+    assert r is not None and r.current_count == 5
+    assert r.config_full_at is None and r.config_crowded_at is None

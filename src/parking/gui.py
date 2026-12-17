@@ -25,9 +25,9 @@ COLOR_LIMIT = "#FF3B30"  # 上限/下限に達したときの点滅色（赤）
 
 # occupancy(status) -> (表示語, 文字色) のマッピング
 STATUS_DISPLAY: dict[str, tuple[str, str]] = {
-    "FULL": ("満車", "#FF3B30"),  # 赤
-    "CROWDED": ("混雑", "#FF9500"),  # 橙
-    "EMPTY": ("空車", "#34C759"),  # 緑
+    "FULL": ("満", "#FF3B30"),  # 赤
+    "CROWDED": ("混", "#FF9500"),  # 橙
+    "EMPTY": ("空", "#34C759"),  # 緑
 }
 # 未知ステータス時のフォールバック
 STATUS_FALLBACK: tuple[str, str] = ("―", COLOR_LABEL_TEXT)
@@ -43,6 +43,7 @@ FONT_THRESH_NUMBER = 22  # 閾値の数値（小）
 FONT_THRESH_BUTTON = 24  # 閾値の ＋/－ ボタン（小）
 
 # サイズ・余白
+STATUS_BOX_SIZE = 88  # ステータス枠の一辺（px・正方形）
 NUMBER_BORDER_WIDTH = 2  # 数値枠の枠線幅
 CURRENT_BOX_WIDTH = 4  # 現在台数ボックスの文字幅
 THRESH_BOX_WIDTH = 4  # 閾値ボックスの文字幅
@@ -140,21 +141,28 @@ class ParkingGui:
         block = tk.Frame(self._root, bg=COLOR_BG)
         block.grid(row=row, column=0, padx=OUTER_PAD, pady=OUTER_PAD, sticky="nsew")
         block.columnconfigure(0, weight=1)
-        self._status_label = tk.Label(
+        # 一辺固定の正方形フレーム。grid_propagate(False) で中身に合わせて
+        # 縮まないようにし、その中央へ1文字ラベルを置く（正方形を保証）。
+        self._status_box = tk.Frame(
             block,
+            width=STATUS_BOX_SIZE,
+            height=STATUS_BOX_SIZE,
+            bg=COLOR_PANEL_BG,
+            highlightbackground=COLOR_BORDER,
+            highlightcolor=COLOR_BORDER,
+            highlightthickness=NUMBER_BORDER_WIDTH,
+        )
+        status_box = self._status_box
+        status_box.grid(row=0, column=0)
+        status_box.grid_propagate(False)
+        self._status_label = tk.Label(
+            status_box,
             textvariable=self._status_word,
             fg=STATUS_FALLBACK[1],
             bg=COLOR_PANEL_BG,
             font=("", FONT_STATUS_WORD, "bold"),
-            relief="solid",
-            bd=NUMBER_BORDER_WIDTH,
-            highlightbackground=COLOR_BORDER,
-            highlightcolor=COLOR_BORDER,
-            highlightthickness=NUMBER_BORDER_WIDTH,
-            padx=24,
-            pady=4,
         )
-        self._status_label.grid(row=0, column=0)
+        self._status_label.place(relx=0.5, rely=0.5, anchor="center")
         nums = tk.Label(
             block,
             textvariable=self._status_nums,

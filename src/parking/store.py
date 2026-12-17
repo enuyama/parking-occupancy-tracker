@@ -21,12 +21,17 @@ class Store:
             "status": "CROWDED",
             "updated_at": "2026-05-18T07:34:21.123456+00:00",
             "full_at": 100,
-            "crowded_at": 80
+            "crowded_at": 80,
+            "config_full_at": 100,
+            "config_crowded_at": 80
         }
 
     full_at / crowded_at は GUI から調整される満車・混雑閾値。後方互換のため、
     キーが無い旧フォーマットも復元できる（その場合 State.full_at /
     State.crowded_at は None）。
+
+    config_full_at / config_crowded_at は保存時点の config.toml 側の閾値で、
+    config 編集の検出に使う（旧フォーマットではキー無し=None）。
 
     履歴は logging モジュール経由で parking.log に残るのでここでは持たない。
     書き込みは tempfile + os.replace で原子的に行う（電源断時の半端書き込み防止）。
@@ -57,8 +62,16 @@ class Store:
                 e,
             )
             return None
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
             logger.error("状態ファイル %s を読めません: %s。0台で初期化します。", self._path, e)
+            return None
+
+        if not isinstance(data, dict):
+            logger.error(
+                "状態ファイル %s の内容が JSON オブジェクトではありません（中身: %r）。0台で初期化します。",
+                self._path,
+                data,
+            )
             return None
 
         try:
@@ -75,6 +88,8 @@ class Store:
                 updated_at=datetime.fromisoformat(data["updated_at"]),
                 full_at=full_at,
                 crowded_at=crowded_at,
+                config_full_at=self._optional_int(data, "config_full_at"),
+                config_crowded_at=self._optional_int(data, "config_crowded_at"),
             )
         except (KeyError, ValueError, TypeError) as e:
             logger.error(
@@ -87,12 +102,29 @@ class Store:
         logger.debug("状態ファイル復元: %r", state)
         return state
 
+    def _optional_int(self, data: dict, key: str) -> int | None:
+        """補助キーの読み取り。不正な型・値は None 扱いにして起動を妨げない。"""
+        raw = data.get(key)
+        if raw is None:
+            return None
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        logger.warning(
+            "状態ファイル %s の %s が不正です（%r）。無視します（旧フォーマット扱い）。",
+            self._path,
+            key,
+            raw,
+        )
+        return None
+
     def save_state(
         self,
         current_count: int,
         status: OccupancyStatus,
         full_at: int,
         crowded_at: int,
+        config_full_at: int | None = None,
+        config_crowded_at: int | None = None,
     ) -> None:
         payload = {
             "current_count": current_count,
@@ -101,6 +133,9 @@ class Store:
             "full_at": full_at,
             "crowded_at": crowded_at,
         }
+        if config_full_at is not None and config_crowded_at is not None:
+            payload["config_full_at"] = config_full_at
+            payload["config_crowded_at"] = config_crowded_at
         # 原子的書き込み: 同一ディレクトリに tempfile を作って os.replace
         dirpath = self._path.parent
         try:
