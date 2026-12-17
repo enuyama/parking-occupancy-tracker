@@ -26,3 +26,16 @@ class State:
     # config が編集されたかを判定するために使う。旧フォーマットでは None。
     config_full_at: int | None = None
     config_crowded_at: int | None = None
+    # 手動の「閉」フラグ。台数から計算する status とは独立。旧フォーマットでは False。
+    closed: bool = False
+
+
+# 外部（GUI・将来のサイネージ出力）へ見せる状態の「閉」を表す値。
+DISPLAY_CLOSED = "CLOSED"
+
+
+def display_status(status: OccupancyStatus | str, closed: bool) -> str:
+    """外に見せる状態。closed なら "CLOSED"、そうでなければ FULL/CROWDED/EMPTY の値。"""
+    if closed:
+        return DISPLAY_CLOSED
+    return status.value if isinstance(status, OccupancyStatus) else str(status)

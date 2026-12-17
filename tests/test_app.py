@@ -162,3 +162,101 @@ def test_every_save_path_writes_config_keys(tmp_path):
 import json  # noqa: E402
 
 
+def test_set_closed_and_release(tmp_path):
+    app = Application(write_app_config(tmp_path))
+    assert app.set_closed(True) is True
+    assert app.set_closed(True) is False  # 同じ値は何もしない
+    snap = app.state_snapshot()
+    assert snap["closed"] is True
+    assert snap["display_status"] == "CLOSED"
+    assert snap["occupancy"] == OccupancyStatus.EMPTY.value  # 台数判定は変えない
+    assert app.set_closed(False) is True
+    assert app.state_snapshot()["display_status"] == "EMPTY"
+
+
+def test_closed_log_only_on_change(tmp_path):
+    import logging
+
+    app = Application(write_app_config(tmp_path))
+    records: list[str] = []
+
+    class _H(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    h = _H(level=logging.INFO)
+    lg = logging.getLogger("parking.app")
+    lg.addHandler(h)
+    try:
+        app.set_closed(True)
+        app.set_closed(True)
+        app.set_closed(False)
+    finally:
+        lg.removeHandler(h)
+    assert records == ["手動操作: 閉に切り替え", "手動操作: 閉を解除 status=EMPTY"]
+
+
+def test_closed_persists_across_restart(tmp_path):
+    cfg = write_app_config(tmp_path)
+    app1 = Application(cfg)
+    for _ in range(3):
+        app1._handle_entry()
+    app1.set_closed(True)
+    app2 = Application(cfg)
+    assert app2.state_snapshot()["closed"] is True
+    assert app2.counter.current == 3
+
+
+def test_closed_survives_count_and_threshold_updates(tmp_path):
+    cfg = write_app_config(tmp_path)
+    app = Application(cfg)
+    app.set_closed(True)
+    app._handle_entry()
+    app.adjust_current(+2)
+    app.adjust_full_at(-1)
+    app.adjust_crowded_at(-1)
+    app.reset_current()
+    app._handle_entry()
+    data = json.loads(Path(app.cfg.storage.state_file).read_text(encoding="utf-8"))
+    assert data["closed"] is True
+    assert data["full_at"] == 99 and data["crowded_at"] == 79
+    assert data["config_full_at"] == 100 and data["config_crowded_at"] == 80
+    assert data["current_count"] == 1
+
+
+def test_closing_keeps_counts_and_thresholds_in_file(tmp_path):
+    app = Application(write_app_config(tmp_path))
+    app.adjust_full_at(-5)
+    for _ in range(4):
+        app._handle_entry()
+    app.set_closed(True)
+    data = json.loads(Path(app.cfg.storage.state_file).read_text(encoding="utf-8"))
+    assert data["current_count"] == 4
+    assert data["full_at"] == 95
+    assert data["status"] == "EMPTY"  # status は台数からの判定のまま
+    assert data["config_full_at"] == 100
+
+
+def test_entries_exits_work_while_closed_and_release_shows_count_status(tmp_path):
+    app = Application(write_app_config(tmp_path))
+    app.set_closed(True)
+    for _ in range(85):
+        app._handle_entry()
+    app._handle_exit()
+    snap = app.state_snapshot()
+    assert snap["current"] == 84
+    assert snap["display_status"] == "CLOSED"
+    assert snap["occupancy"] == "CROWDED"
+    app.set_closed(False)
+    assert app.state_snapshot()["display_status"] == "CROWDED"
+
+
+def test_closed_with_threshold_change_then_release(tmp_path):
+    app = Application(write_app_config(tmp_path))
+    for _ in range(50):
+        app._handle_entry()
+    app.set_closed(True)
+    app.adjust_crowded_at(-31)  # crowded_at=49 -> 50台は CROWDED
+    assert app.state_snapshot()["display_status"] == "CLOSED"
+    app.set_closed(False)
+    assert app.state_snapshot()["display_status"] == "CROWDED"

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from parking.models import OccupancyStatus
 from parking.store import Store
 
@@ -212,3 +214,36 @@ def test_invalid_config_threshold_type_does_not_break_restore(tmp_path):
     r = Store(path).restore()
     assert r is not None and r.current_count == 5
     assert r.config_full_at is None and r.config_crowded_at is None
+
+
+# ----- closed（手動の閉フラグ） -------------------------------------------
+def test_closed_roundtrip_and_default(tmp_path):
+    path = tmp_path / "s.json"
+    s = Store(path)
+    s.save_state(5, OccupancyStatus.EMPTY, 100, 80)
+    assert s.restore().closed is False
+    s.save_state(5, OccupancyStatus.EMPTY, 100, 80, closed=True)
+    assert s.restore().closed is True
+
+
+def test_closed_missing_key_old_file_is_false(tmp_path):
+    path = tmp_path / "s.json"
+    Store(path).save_state(5, OccupancyStatus.EMPTY, 100, 80)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["closed"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    state = Store(path).restore()
+    assert state.closed is False and state.current_count == 5
+
+
+@pytest.mark.parametrize("bad", ["true", 1, 0, "yes", [True]])
+def test_closed_invalid_value_warns_and_keeps_count(tmp_path, caplog, bad):
+    path = tmp_path / "s.json"
+    Store(path).save_state(7, OccupancyStatus.CROWDED, 100, 80)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["closed"] = bad
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        state = Store(path).restore()
+    assert state is not None and state.closed is False and state.current_count == 7
+    assert any("closed" in r.getMessage() for r in caplog.records)

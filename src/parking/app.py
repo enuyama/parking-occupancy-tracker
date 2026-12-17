@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .config import Config, ConfigError, load_config
 from .counter import CountResult, OccupancyCounter
+from .models import display_status
 from .receivers.base import EventReceiver
 from .store import Store
 
@@ -103,6 +104,10 @@ class Application:
         self.store = Store(self.cfg.storage.state_file)
         restored = self.store.restore()
         initial_count = restored.current_count if restored is not None else 0
+        # 手動の「閉」フラグ（台数・閾値とは独立）。再起動後も維持する。
+        self._closed = restored.closed if restored is not None else False
+        if self._closed:
+            logger.info("状態を復元: 閉（手動）")
         if restored is not None:
             logger.info(
                 "状態を復元: current=%d status=%s updated_at=%s",
@@ -233,6 +238,9 @@ class Application:
                 "current": self.counter.current,
                 "total": self.counter.total_spaces,
                 "occupancy": self.counter.status.value,
+                # 閉フラグと、外に見せる状態（closed なら CLOSED、他は occupancy と同じ）。
+                "closed": self._closed,
+                "display_status": display_status(self.counter.status, self._closed),
                 "full_at": self.counter.full_at,
                 "crowded_at": self.counter.crowded_at,
             }
@@ -251,6 +259,30 @@ class Application:
     def manual_exit(self) -> None:
         """GUI の「現在台数 －」ボタン用。手動で1台出庫扱いにする。"""
         self._apply_event("手動出庫", self.counter.record_exit)
+
+    def set_closed(self, closed: bool) -> bool:
+        """GUI の「閉にする/閉を解除」確認後に呼ぶ。閉フラグを目標値に設定する。
+
+        台数・閾値はそのまま。変化があったときだけ True を返し、INFO ログと
+        永続化を行う（同じ値の再設定は何もしない）。
+        """
+        closed = bool(closed)
+        with self._counter_lock:
+            if closed == self._closed:
+                return False
+            self._closed = closed
+            if closed:
+                logger.info("手動操作: 閉に切り替え")
+            else:
+                logger.info("手動操作: 閉を解除 status=%s", self.counter.status.value)
+            self._save_current_state()
+            return True
+
+    @property
+    def display_status(self) -> str:
+        """外に見せる状態（closed なら "CLOSED"、そうでなければ FULL/CROWDED/EMPTY）。"""
+        with self._counter_lock:
+            return display_status(self.counter.status, self._closed)
 
     def adjust_full_at(self, delta: int) -> CountResult:
         """GUI の「満車台数 ＋/－」ボタン用。full_at を delta だけ増減する。
@@ -319,6 +351,7 @@ class Application:
             self.counter.crowded_at,
             config_full_at=self.cfg.thresholds.full_at,
             config_crowded_at=self.cfg.thresholds.crowded_at,
+            closed=self._closed,
         )
 
     def _save_after_threshold_change(self, label: str, result: CountResult) -> None:

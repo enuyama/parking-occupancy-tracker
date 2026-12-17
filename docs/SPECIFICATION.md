@@ -246,12 +246,14 @@ current >= crowded_at    -> CROWDED   （かつ < full_at）
   "full_at": 100,
   "crowded_at": 80,
   "config_full_at": 100,
-  "config_crowded_at": 80
+  "config_crowded_at": 80,
+  "closed": false
 }
 ```
 
 - `updated_at` は UTC ISO8601。
 - `full_at` / `crowded_at` は GUI で調整した現在の閾値、`config_full_at` / `config_crowded_at` は保存時点の `config.toml` 側の閾値（config 編集の検出用）。
+- `closed` は手動の「閉」フラグ（`status` は従来どおり台数からの判定で、`closed` とは独立）。キーが無い旧フォーマットは `false`、bool 以外の値は WARNING を出して `false` とし、台数の復元は続ける。GUI の「閉にする/閉を解除」は確認表示を経て `Application.set_closed(bool)` を呼ぶ。外に見せる状態は `display_status`（`closed` なら `CLOSED`、そうでなければ `FULL`/`CROWDED`/`EMPTY`）で、`state_snapshot()` の `closed` / `display_status` にも出る。閉の間も計数・手動補正・閾値調整は動く。
 - 書き込みは同一ディレクトリの一時ファイル → `os.replace` で原子的に置換（電源断時の半端書き込み防止）。
 - 親ディレクトリが無ければ自動作成。
 

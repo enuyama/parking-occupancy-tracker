@@ -23,7 +23,8 @@ class Store:
             "full_at": 100,
             "crowded_at": 80,
             "config_full_at": 100,
-            "config_crowded_at": 80
+            "config_crowded_at": 80,
+            "closed": false
         }
 
     full_at / crowded_at は GUI から調整される満車・混雑閾値。後方互換のため、
@@ -32,6 +33,9 @@ class Store:
 
     config_full_at / config_crowded_at は保存時点の config.toml 側の閾値で、
     config 編集の検出に使う（旧フォーマットではキー無し=None）。
+
+    closed は手動の「閉」フラグ（status=台数からの判定、とは独立）。キーが無い
+    旧フォーマット・bool 以外の値は False 扱い。
 
     履歴は logging モジュール経由で parking.log に残るのでここでは持たない。
     書き込みは tempfile + os.replace で原子的に行う（電源断時の半端書き込み防止）。
@@ -90,6 +94,7 @@ class Store:
                 crowded_at=crowded_at,
                 config_full_at=self._optional_int(data, "config_full_at"),
                 config_crowded_at=self._optional_int(data, "config_crowded_at"),
+                closed=self._optional_bool(data, "closed"),
             )
         except (KeyError, ValueError, TypeError) as e:
             logger.error(
@@ -117,6 +122,21 @@ class Store:
         )
         return None
 
+    def _optional_bool(self, data: dict, key: str) -> bool:
+        """bool の補助キー。キー無しは False、bool 以外は警告して False（台数復元は続ける）。"""
+        raw = data.get(key)
+        if raw is None:
+            return False
+        if isinstance(raw, bool):
+            return raw
+        logger.warning(
+            "状態ファイル %s の %s が bool ではありません（%r）。False として扱います。",
+            self._path,
+            key,
+            raw,
+        )
+        return False
+
     def save_state(
         self,
         current_count: int,
@@ -125,6 +145,7 @@ class Store:
         crowded_at: int,
         config_full_at: int | None = None,
         config_crowded_at: int | None = None,
+        closed: bool = False,
     ) -> None:
         payload = {
             "current_count": current_count,
@@ -132,6 +153,7 @@ class Store:
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "full_at": full_at,
             "crowded_at": crowded_at,
+            "closed": bool(closed),
         }
         if config_full_at is not None and config_crowded_at is not None:
             payload["config_full_at"] = config_full_at
