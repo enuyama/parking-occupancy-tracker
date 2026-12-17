@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .config import Config, ConfigError, load_config
 from .counter import CountResult, OccupancyCounter
+from .models import display_status
 from .receivers.base import EventReceiver
 from .store import Store
 
@@ -103,6 +104,10 @@ class Application:
         self.store = Store(self.cfg.storage.state_file)
         restored = self.store.restore()
         initial_count = restored.current_count if restored is not None else 0
+        # 手動の「閉」フラグ（台数・閾値とは独立）。再起動後も維持する。
+        self._closed = restored.closed if restored is not None else False
+        if self._closed:
+            logger.info("状態を復元: 閉（手動）")
         if restored is not None:
             logger.info(
                 "状態を復元: current=%d status=%s updated_at=%s",
@@ -116,7 +121,26 @@ class Application:
         # 1 <= crowded_at <= full_at <= total を満たす場合のみ採用する。
         # 不整合・範囲外なら config 既定の閾値にフォールバック（組単位）。
         thresholds = self.cfg.thresholds
-        if restored is not None and (restored.full_at is not None or restored.crowded_at is not None):
+        config_edited = (
+            restored is not None
+            and restored.config_full_at is not None
+            and restored.config_crowded_at is not None
+            and (restored.config_full_at, restored.config_crowded_at)
+            != (thresholds.full_at, thresholds.crowded_at)
+        )
+        if config_edited:
+            # 保存時点と現在の config 値が異なる = config.toml が編集された。
+            # 古い GUI 調整値より config を優先し、台数は維持する。
+            logger.info(
+                "config.toml の閾値が前回保存時から変更されたため、config の値を採用します"
+                "（前回 crowded=%d full=%d → 今回 crowded=%d full=%d）。台数 %d は維持します。",
+                restored.config_crowded_at,
+                restored.config_full_at,
+                thresholds.crowded_at,
+                thresholds.full_at,
+                restored.current_count,
+            )
+        elif restored is not None and (restored.full_at is not None or restored.crowded_at is not None):
             total = self.cfg.parking.total_spaces
             cand_full = restored.full_at if restored.full_at is not None else thresholds.full_at
             cand_crowded = restored.crowded_at if restored.crowded_at is not None else thresholds.crowded_at
@@ -157,9 +181,7 @@ class Application:
 
         # 復元直後の状態を1度保存（初回起動時に state ファイルを確実に作る）
         try:
-            self.store.save_state(
-                self.counter.current, self.counter.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(self.counter.current, self.counter.status)
         except OSError:
             logger.warning("初期状態の保存に失敗しました（メモリ上では継続します）。")
 
@@ -202,9 +224,7 @@ class Application:
                     result.current,
                 )
             try:
-                self.store.save_state(
-                    result.current, result.status, self.counter.full_at, self.counter.crowded_at
-                )
+                self._persist(result.current, result.status)
             except OSError:
                 # 保存失敗してもメモリ上のカウントは維持して動作継続。
                 logger.warning(
@@ -218,6 +238,9 @@ class Application:
                 "current": self.counter.current,
                 "total": self.counter.total_spaces,
                 "occupancy": self.counter.status.value,
+                # 閉フラグと、外に見せる状態（closed なら CLOSED、他は occupancy と同じ）。
+                "closed": self._closed,
+                "display_status": display_status(self.counter.status, self._closed),
                 "full_at": self.counter.full_at,
                 "crowded_at": self.counter.crowded_at,
             }
@@ -236,6 +259,30 @@ class Application:
     def manual_exit(self) -> None:
         """GUI の「現在台数 －」ボタン用。手動で1台出庫扱いにする。"""
         self._apply_event("手動出庫", self.counter.record_exit)
+
+    def set_closed(self, closed: bool) -> bool:
+        """GUI の「閉にする/閉を解除」確認後に呼ぶ。閉フラグを目標値に設定する。
+
+        台数・閾値はそのまま。変化があったときだけ True を返し、INFO ログと
+        永続化を行う（同じ値の再設定は何もしない）。
+        """
+        closed = bool(closed)
+        with self._counter_lock:
+            if closed == self._closed:
+                return False
+            self._closed = closed
+            if closed:
+                logger.info("手動操作: 閉に切り替え")
+            else:
+                logger.info("手動操作: 閉を解除 status=%s", self.counter.status.value)
+            self._save_current_state()
+            return True
+
+    @property
+    def display_status(self) -> str:
+        """外に見せる状態（closed なら "CLOSED"、そうでなければ FULL/CROWDED/EMPTY）。"""
+        with self._counter_lock:
+            return display_status(self.counter.status, self._closed)
 
     def adjust_full_at(self, delta: int) -> CountResult:
         """GUI の「満車台数 ＋/－」ボタン用。full_at を delta だけ増減する。
@@ -295,12 +342,22 @@ class Application:
             self._save_after_threshold_change("混雑台数", result)
             return result
 
+    def _persist(self, current: int, status) -> None:
+        """状態を保存する。config 側の閾値も併せて保存し、config 編集を次回起動で検出できるようにする。"""
+        self.store.save_state(
+            current,
+            status,
+            self.counter.full_at,
+            self.counter.crowded_at,
+            config_full_at=self.cfg.thresholds.full_at,
+            config_crowded_at=self.cfg.thresholds.crowded_at,
+            closed=self._closed,
+        )
+
     def _save_after_threshold_change(self, label: str, result: CountResult) -> None:
         """閾値変更後の状態を永続化する（_counter_lock 保持中に呼ぶこと）。"""
         try:
-            self.store.save_state(
-                result.current, result.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(result.current, result.status)
         except OSError:
             logger.warning(
                 "%s変更の永続化に失敗しました（full_at=%d crowded_at=%d）。メモリ上では継続します。",
@@ -362,9 +419,7 @@ class Application:
     def _save_current_state(self) -> None:
         """現在状態を永続化する（_counter_lock 保持中に呼ぶこと）。"""
         try:
-            self.store.save_state(
-                self.counter.current, self.counter.status, self.counter.full_at, self.counter.crowded_at
-            )
+            self._persist(self.counter.current, self.counter.status)
         except OSError:
             logger.warning(
                 "状態の永続化に失敗しました（current=%d）。メモリ上では継続します。",

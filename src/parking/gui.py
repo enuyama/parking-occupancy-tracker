@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import tkinter as tk
 from typing import Callable, Protocol
 
@@ -22,13 +23,24 @@ COLOR_BUTTON_BG = "#4FC3F7"  # ＋/－ ボタン背景（水色）
 COLOR_BUTTON_ACTIVE_BG = "#0288D1"  # 押下中の背景（濃い水色）
 COLOR_BUTTON_TEXT = "#FFFFFF"  # ボタン記号の色（白）
 COLOR_LIMIT = "#FF3B30"  # 上限/下限に達したときの点滅色（赤）
+# 「閉」（手動）。満/混/空と見分けるため枠ごと濃いグレー地＋白文字にする。
+COLOR_CLOSED_BG = "#555555"  # 「閉」表示の枠・文字の背景（濃いグレー）
+COLOR_CLOSED_TEXT = "#FFFFFF"  # 「閉」の文字色（白）
+COLOR_CLOSE_BUTTON_BG = "#78909C"  # 「閉にする/閉を解除」ボタン背景（青灰）
+COLOR_CLOSE_BUTTON_ACTIVE_BG = "#455A64"  # 同・押下中
+COLOR_CONFIRM_BG = "#000000"  # 確認表示（ウィンドウ全面に重ねる）の背景
+COLOR_CONFIRM_OK_BG = "#E53935"  # 確認表示の実行ボタン背景
+COLOR_CONFIRM_OK_ACTIVE_BG = "#B71C1C"  # 同・押下中
+COLOR_CONFIRM_CANCEL_BG = "#78909C"  # 確認表示の「やめる」ボタン背景
 
 # occupancy(status) -> (表示語, 文字色) のマッピング
 STATUS_DISPLAY: dict[str, tuple[str, str]] = {
-    "FULL": ("満車", "#FF3B30"),  # 赤
-    "CROWDED": ("混雑", "#FF9500"),  # 橙
-    "EMPTY": ("空車", "#34C759"),  # 緑
+    "FULL": ("満", "#FF3B30"),  # 赤
+    "CROWDED": ("混", "#FF9500"),  # 橙
+    "EMPTY": ("空", "#34C759"),  # 緑
 }
+# 外に見せる状態が「閉」のとき（display_status == "CLOSED"）
+CLOSED_DISPLAY: tuple[str, str] = ("閉", COLOR_CLOSED_TEXT)
 # 未知ステータス時のフォールバック
 STATUS_FALLBACK: tuple[str, str] = ("―", COLOR_LABEL_TEXT)
 
@@ -41,8 +53,13 @@ FONT_STEP_BUTTON = 40  # 現在台数の ＋/－ ボタン（大）
 FONT_THRESH_LABEL = 15  # 「満車台数」「混雑台数」見出し（小）
 FONT_THRESH_NUMBER = 22  # 閾値の数値（小）
 FONT_THRESH_BUTTON = 24  # 閾値の ＋/－ ボタン（小）
+FONT_CLOSE_BUTTON = 18  # 「閉にする/閉を解除」ボタン
+FONT_CONFIRM_MESSAGE = 34  # 確認表示の問い合わせ文
+FONT_CONFIRM_SUB = 20  # 確認表示の補足（解除後の表示）
+FONT_CONFIRM_BUTTON = 28  # 確認表示のボタン
 
 # サイズ・余白
+STATUS_BOX_SIZE = 88  # ステータス枠の一辺（px・正方形）
 NUMBER_BORDER_WIDTH = 2  # 数値枠の枠線幅
 CURRENT_BOX_WIDTH = 4  # 現在台数ボックスの文字幅
 THRESH_BOX_WIDTH = 4  # 閾値ボックスの文字幅
@@ -53,6 +70,12 @@ THRESH_BUTTON_PADY = 8  # 閾値 ＋/－ ボタンの内余白（縦）
 BUTTON_BORDER_WIDTH = 3  # ボタンの立体枠
 OUTER_PAD = 8  # ブロック間の余白
 GAP = 8  # 行内の要素間ギャップ
+CLOSE_BUTTON_PADX = 24  # 「閉にする/閉を解除」ボタンの内余白（横）
+CLOSE_BUTTON_PADY = 17  # 同（縦）
+CONFIRM_BUTTON_PADX = 36  # 確認表示ボタンの内余白（横）
+CONFIRM_BUTTON_PADY = 20  # 確認表示ボタンの内余白（縦）
+CONFIRM_GUARD_S = 0.5  # 確認表示を閉じた直後、メイン画面の全ボタンの押下を無視する秒数（背後の＋/－への2度押し防止）
+CONFIRM_BUTTON_GAP = 140  # 「やめる」と実行ボタンの間隔（誤タッチ防止）
 
 FLASH_MS = 250  # 限界点滅の表示時間
 
@@ -70,6 +93,8 @@ class _AppLike(Protocol):
 
     def adjust_crowded_at(self, delta: int) -> object: ...
 
+    def set_closed(self, closed: bool) -> object: ...
+
 
 class ParkingGui:
     """駐車場満空混システムのタッチ/クリック操作パネル（Tkinter）。
@@ -85,6 +110,8 @@ class ParkingGui:
         1) ステータス（満車/混雑/空車 ＋ 現在/満車 の数字）
         2) 現在の台数（主役・大）  [－]  数値  [＋]
         3) 満車台数 / 混雑台数（小さめ）  各 [－] 数値 [＋]
+    ステータス段の右端に「閉にする/閉を解除」ボタンがあり、押すと全面に確認表示
+    （やめる/実行）を重ねる。閉の間はステータス枠に「閉」（グレー地）を表示する。
     ＋/－ は水色の ``tk.Label`` ボタンで、押した瞬間に1台/1段だけ増減する
     （``after`` タイマー・長押し連打は使わない）。上限/下限に達したときは数値を
     赤く点滅させる。
@@ -103,6 +130,11 @@ class ParkingGui:
         self._poll_interval_ms = max(1, int(poll_interval_ms))
         self._fullscreen = bool(fullscreen)
         self._stop_event: threading.Event | None = None
+        self._clock: Callable[[], float] = time.monotonic  # テストで差し替え可能
+        self._guard_until = 0.0  # この時刻までメイン画面のボタン押下を無視
+        self._confirm: tk.Frame | None = None  # 開いている確認表示（無ければ None）
+        self._last_occupancy = ""  # 直近スナップショットの台数ベース判定（解除後の表示用）
+        self._closed = False  # 直近スナップショットの閉フラグ（ボタン文言の切替用）
 
         self._root = tk.Tk()
         self._root.title("駐車場 満空混")
@@ -120,6 +152,8 @@ class ParkingGui:
         self._current_value = tk.StringVar(value="-")
         self._full_at_value = tk.StringVar(value="-")
         self._crowded_at_value = tk.StringVar(value="-")
+        self._close_button_text = tk.StringVar(value="閉にする")
+        self._confirm_sub = tk.StringVar(value="")
 
         self._build_widgets()
 
@@ -140,21 +174,28 @@ class ParkingGui:
         block = tk.Frame(self._root, bg=COLOR_BG)
         block.grid(row=row, column=0, padx=OUTER_PAD, pady=OUTER_PAD, sticky="nsew")
         block.columnconfigure(0, weight=1)
-        self._status_label = tk.Label(
+        # 一辺固定の正方形フレーム。grid_propagate(False) で中身に合わせて
+        # 縮まないようにし、その中央へ1文字ラベルを置く（正方形を保証）。
+        self._status_box = tk.Frame(
             block,
+            width=STATUS_BOX_SIZE,
+            height=STATUS_BOX_SIZE,
+            bg=COLOR_PANEL_BG,
+            highlightbackground=COLOR_BORDER,
+            highlightcolor=COLOR_BORDER,
+            highlightthickness=NUMBER_BORDER_WIDTH,
+        )
+        status_box = self._status_box
+        status_box.grid(row=0, column=0)
+        status_box.grid_propagate(False)
+        self._status_label = tk.Label(
+            status_box,
             textvariable=self._status_word,
             fg=STATUS_FALLBACK[1],
             bg=COLOR_PANEL_BG,
             font=("", FONT_STATUS_WORD, "bold"),
-            relief="solid",
-            bd=NUMBER_BORDER_WIDTH,
-            highlightbackground=COLOR_BORDER,
-            highlightcolor=COLOR_BORDER,
-            highlightthickness=NUMBER_BORDER_WIDTH,
-            padx=24,
-            pady=4,
         )
-        self._status_label.grid(row=0, column=0)
+        self._status_label.place(relx=0.5, rely=0.5, anchor="center")
         nums = tk.Label(
             block,
             textvariable=self._status_nums,
@@ -163,6 +204,14 @@ class ParkingGui:
             font=("", FONT_STATUS_NUMS, "bold"),
         )
         nums.grid(row=1, column=0, pady=(GAP, 0))
+        # 「閉にする/閉を解除」ボタン: 縦に行を足さず、ステータス枠と同じセルの右端に置く。
+        self._close_button = self._make_button(
+            block, "", self._open_confirm,
+            font_size=FONT_CLOSE_BUTTON, padx=CLOSE_BUTTON_PADX, pady=CLOSE_BUTTON_PADY,
+            name="閉切替", bg=COLOR_CLOSE_BUTTON_BG, active_bg=COLOR_CLOSE_BUTTON_ACTIVE_BG,
+        )
+        self._close_button.configure(textvariable=self._close_button_text)
+        self._close_button.grid(row=0, column=0, rowspan=2, sticky="e", padx=OUTER_PAD)
 
     def _build_current(self, row: int) -> None:
         """現在の台数（主役）。[－] 数値 [＋]。"""
@@ -196,11 +245,11 @@ class ParkingGui:
         )
 
         # 1クリック=1台（押した瞬間に発火。長押し連打・タイマーは無し）。
-        minus = self._make_button(
+        self._current_minus = minus = self._make_button(
             controls, "－", self._make_press(self._app.manual_exit, "current", box),
             font_size=FONT_STEP_BUTTON, padx=STEP_BUTTON_PADX, pady=STEP_BUTTON_PADY, name="現在−",
         )
-        plus = self._make_button(
+        self._current_plus = plus = self._make_button(
             controls, "＋", self._make_press(self._app.manual_entry, "current", box),
             font_size=FONT_STEP_BUTTON, padx=STEP_BUTTON_PADX, pady=STEP_BUTTON_PADY, name="現在＋",
         )
@@ -259,6 +308,8 @@ class ParkingGui:
     def _make_button(
         self, parent: tk.Frame, text: str, command: Callable[[], object], *,
         font_size: int, padx: int, pady: int, name: str = "",
+        bg: str = COLOR_BUTTON_BG, active_bg: str = COLOR_BUTTON_ACTIVE_BG,
+        guarded: bool = True,
     ) -> tk.Label:
         """水色のボタンを ``tk.Label`` で生成する（macOS でも背景色が効く）。
 
@@ -269,22 +320,25 @@ class ParkingGui:
         """
 
         lbl = tk.Label(
-            parent, text=text, fg=COLOR_BUTTON_TEXT, bg=COLOR_BUTTON_BG,
+            parent, text=text, fg=COLOR_BUTTON_TEXT, bg=bg,
             font=("", font_size, "bold"),
             padx=padx, pady=pady, relief="raised", bd=BUTTON_BORDER_WIDTH, cursor="hand2",
         )
 
         def on_press(_event: object) -> None:
+            # 確認表示を閉じた直後の猶予中は、メイン画面のボタンを無視（色も変えない）。
+            if guarded and self._clock() < self._guard_until:
+                return
             logger.debug("ボタン押下: %s", name or text)
             try:
-                lbl.configure(bg=COLOR_BUTTON_ACTIVE_BG)
+                lbl.configure(bg=active_bg)
             except tk.TclError:
                 pass
             command()  # 押した瞬間に1回だけ
 
         def restore(_event: object) -> None:
             try:
-                lbl.configure(bg=COLOR_BUTTON_BG)
+                lbl.configure(bg=bg)
             except tk.TclError:
                 pass
 
@@ -292,6 +346,75 @@ class ParkingGui:
         lbl.bind("<ButtonRelease-1>", restore)
         lbl.bind("<Leave>", restore)
         return lbl
+
+    # ----- 閉の確認表示 -----------------------------------------------------
+    def _open_confirm(self) -> None:
+        """確認表示をウィンドウ全面に重ねる（messagebox/Toplevel は使わない）。
+
+        全面を覆うので背後の ＋/－ 等は押せない。二重には開かない。
+        目標値（閉にする/解除する）は開いた時点の閉フラグから決める。
+        """
+        if self._confirm is not None:
+            return
+        target = not self._closed
+        overlay = tk.Frame(self._root, bg=COLOR_CONFIRM_BG)
+        overlay.place(x=0, y=0, relwidth=1, relheight=1)
+        overlay.lift()
+        self._confirm = overlay
+        inner = tk.Frame(overlay, bg=COLOR_CONFIRM_BG)
+        inner.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(
+            inner, text="閉に切り替えますか？" if target else "閉を解除しますか？",
+            fg=COLOR_LABEL_TEXT, bg=COLOR_CONFIRM_BG, font=("", FONT_CONFIRM_MESSAGE, "bold"),
+        ).grid(row=0, column=0, columnspan=3, pady=(0, GAP))
+        tk.Label(
+            inner, textvariable=self._confirm_sub, fg=COLOR_SUB_TEXT, bg=COLOR_CONFIRM_BG,
+            font=("", FONT_CONFIRM_SUB, "bold"),
+        ).grid(row=1, column=0, columnspan=3, pady=(0, OUTER_PAD * 2))
+        # 左に「やめる」、右に実行。元のボタン（右上）とは重ならず、間隔も空ける。
+        self._confirm_cancel = self._make_button(
+            inner, "やめる", self._close_confirm,
+            font_size=FONT_CONFIRM_BUTTON, padx=CONFIRM_BUTTON_PADX, pady=CONFIRM_BUTTON_PADY,
+            name="確認やめる", guarded=False, bg=COLOR_CONFIRM_CANCEL_BG, active_bg=COLOR_CLOSE_BUTTON_ACTIVE_BG,
+        )
+        self._confirm_ok = self._make_button(
+            inner, "閉にする" if target else "解除する", lambda: self._execute_confirm(target),
+            font_size=FONT_CONFIRM_BUTTON, padx=CONFIRM_BUTTON_PADX, pady=CONFIRM_BUTTON_PADY,
+            name="確認実行", guarded=False, bg=COLOR_CONFIRM_OK_BG, active_bg=COLOR_CONFIRM_OK_ACTIVE_BG,
+        )
+        self._confirm_cancel.grid(row=2, column=0)
+        inner.columnconfigure(1, minsize=CONFIRM_BUTTON_GAP)
+        self._confirm_ok.grid(row=2, column=2)
+        if target:
+            self._confirm_sub.set("")
+        else:
+            self._refresh_confirm_sub(self._last_occupancy)
+
+    def _close_confirm(self) -> None:
+        overlay, self._confirm = self._confirm, None
+        if overlay is not None:
+            self._guard_until = self._clock() + CONFIRM_GUARD_S
+            try:
+                overlay.destroy()
+            except tk.TclError:
+                pass
+
+    def _execute_confirm(self, target: bool) -> None:
+        # 先に確認表示を閉じる（実行ボタンの二重押下で2回走らせない）。
+        if self._confirm is None:
+            return
+        self._close_confirm()
+        try:
+            self._app.set_closed(target)
+        except Exception:
+            logger.exception("閉の切り替えに失敗しました（target=%s）。", target)
+            return
+        self._update_display(self._app.state_snapshot())
+
+    def _refresh_confirm_sub(self, occupancy: str) -> None:
+        """解除確認の補足（解除後の表示）を、現在の台数ベースの判定で更新する。"""
+        word = STATUS_DISPLAY.get(occupancy, STATUS_FALLBACK)[0]
+        self._confirm_sub.set(f"解除すると「{word}」になります")
 
     # ----- 操作ハンドラ -----------------------------------------------------
     def _make_press(
@@ -390,9 +513,23 @@ class ParkingGui:
     def _update_display(self, snapshot: dict) -> None:
         """スナップショットの内容をラベルへ反映する。"""
         occupancy = str(snapshot.get("occupancy", ""))
-        word, color = STATUS_DISPLAY.get(occupancy, STATUS_FALLBACK)
+        closed = bool(snapshot.get("closed", False))
+        # 外に見せる状態（閉なら CLOSED）。判定は app 側で1か所に集約済み。
+        shown = str(snapshot.get("display_status", occupancy))
+        self._last_occupancy = occupancy
+        if shown == "CLOSED":
+            word, color = CLOSED_DISPLAY
+            box_bg = COLOR_CLOSED_BG
+        else:
+            word, color = STATUS_DISPLAY.get(shown, STATUS_FALLBACK)
+            box_bg = COLOR_PANEL_BG
         self._status_word.set(word)
-        self._status_label.configure(fg=color)
+        self._status_label.configure(fg=color, bg=box_bg)
+        self._status_box.configure(bg=box_bg)
+        self._closed = closed
+        self._close_button_text.set("閉を解除" if closed else "閉にする")
+        if self._confirm is not None and closed:
+            self._refresh_confirm_sub(occupancy)
 
         current = snapshot.get("current")
         full_at = snapshot.get("full_at")
